@@ -54,6 +54,41 @@ type AeronCluster struct {
 	correlationId        int64
 	nextRetryConnectTime int64
 	awaitTimeoutTime     int64
+	newLeaderGraceUntil  int64 // ingress to a new leader may still be connecting until then
+}
+
+// newLeaderGrace is how long the ingress publication to a new leader may stay unconnected before
+// the session is given up.
+const newLeaderGrace = 5 * time.Second
+
+// closePublication is replaced in tests.
+var closePublication = func(p *aeron.Publication) error { return p.Close() }
+
+// usable reports whether a member publication can be (re)used: a closed one never connects
+// again.
+func usable(p *aeron.Publication) bool { return p != nil && !p.IsClosed() }
+
+// ingressLost reports whether a connected client must give up its session because the ingress
+// publication is not connected: not while a new leader's publication is still connecting.
+func ingressLost(connected bool, nowMs, graceUntilMs int64) bool {
+	return !connected && nowMs >= graceUntilMs
+}
+
+// dropIngressPub closes the ingress publication and makes the member that owned it forget it, so
+// that the member gets a new publication when it is leader again.
+func (ac *AeronCluster) dropIngressPub() {
+	if ac.ingressPub == nil {
+		return
+	}
+	for _, m := range ac.memberByIdMap {
+		if m.publication == ac.ingressPub {
+			m.publication = nil
+		}
+	}
+	if err := closePublication(ac.ingressPub); err != nil {
+		logger.Warningf("error closing ingress publication: %v", err)
+	}
+	ac.ingressPub = nil
 }
 
 type memberIngress struct {
@@ -178,7 +213,7 @@ func (ac *AeronCluster) Poll() int {
 			ac.nextRetryConnectTime = now + (30 * time.Second).Milliseconds()
 		}
 	case clientConnected:
-		if ac.ingressPub.IsConnected() {
+		if !ingressLost(ac.ingressPub != nil && ac.ingressPub.IsConnected(), time.Now().UnixMilli(), ac.newLeaderGraceUntil) {
 			return ac.pollEgress(10)
 			// TODO: check if state == closed
 		} else {
@@ -190,7 +225,7 @@ func (ac *AeronCluster) Poll() int {
 }
 
 func (ac *AeronCluster) Offer(buffer *atomic.Buffer, offset, length int32) int64 {
-	if ac.state != clientConnected {
+	if ac.state != clientConnected || ac.ingressPub == nil { // nil: a new leader whose publication could not be created
 		return aeron.NotConnected
 	} else {
 		hdrBuf := ac.sessionMsgHdrBuffer
@@ -199,7 +234,7 @@ func (ac *AeronCluster) Offer(buffer *atomic.Buffer, offset, length int32) int64
 }
 
 func (ac *AeronCluster) SendKeepAlive() bool {
-	if !ac.IsConnected() {
+	if !ac.IsConnected() || ac.ingressPub == nil {
 		return false
 	}
 	buf := ac.keepAliveBuffer
@@ -261,7 +296,7 @@ func (ac *AeronCluster) updateMemberEndpoints(endpoints string) {
 				}
 			}
 			if member.memberId == ac.leaderMemberId {
-				if member.publication == nil {
+				if !usable(member.publication) {
 					pub, err := ac.createIngressPublication(address)
 					if err == nil {
 						member.publication = pub
@@ -281,7 +316,7 @@ func (ac *AeronCluster) updateMemberEndpoints(endpoints string) {
 func (ac *AeronCluster) createPublications() (int, error) {
 	if len(ac.memberByIdMap) > 0 {
 		for _, member := range ac.memberByIdMap {
-			if member.publication == nil {
+			if !usable(member.publication) {
 				pub, err := ac.createIngressPublication(member.endpoint)
 				if err != nil {
 					return 0, err
@@ -436,11 +471,9 @@ func (ac *AeronCluster) onNewLeaderEvent(buffer *atomic.Buffer, offset, length i
 		ac.sessionMsgHdrBuffer.PutInt64(cluster.SBEHeaderLength, e.LeadershipTermId)
 		ac.keepAliveBuffer.PutInt64(cluster.SBEHeaderLength, e.LeadershipTermId)
 		if ac.opts.IngressEndpoints != "" {
-			if err := ac.ingressPub.Close(); err != nil {
-				logger.Warningf("error closing ingress publication: %v", err)
-			}
-			ac.ingressPub = nil
+			ac.dropIngressPub()
 			ac.updateMemberEndpoints(string(e.IngressEndpoints))
+			ac.newLeaderGraceUntil = time.Now().UnixMilli() + newLeaderGrace.Milliseconds()
 		}
 		ac.fragmentAssembler.Clear()
 		ac.egressListener.OnNewLeader(ac, e.LeadershipTermId, e.LeaderMemberId)
@@ -475,6 +508,7 @@ func (ac *AeronCluster) onSessionEvent(buffer *atomic.Buffer, offset, length int
 			ac.updateMemberEndpoints(string(e.Detail))
 			ac.closeNonLeaderPublications()
 			ac.state = clientAwaitPublicationConnected
+			ac.awaitTimeoutTime = time.Now().UnixMilli() + (5 * time.Second).Milliseconds()
 		case codecs.EventCode.ERROR:
 			ac.egressListener.OnError(ac, string(e.Detail))
 			ac.state = clientDisconnected
